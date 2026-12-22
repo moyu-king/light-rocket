@@ -1,0 +1,23 @@
+# Local-only regression example. Contains no remote node or subscription.
+template: &local
+  type: select
+  proxies: [DIRECT, REJECT]
+proxy-groups:
+  - name: 本机策略
+    <<: *local
+rule-providers:
+  local-only:
+    type: inline
+    behavior: domain
+    payload:
+      - '+.example.test'
+sub-rules:
+  local-tcp:
+    - MATCH,本机策略
+rules:
+  - RULE-SET,local-only,REJECT
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT,no-resolve
+  - GEOSITE,cn,本机策略
+  - SUB-RULE,(NETWORK,TCP),local-tcp
+  - MATCH,本机策略

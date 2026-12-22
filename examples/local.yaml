@@ -1,0 +1,11 @@
+# 只有本机直连和拒绝策略，无需外部服务器。
+proxies: []
+proxy-groups:
+  - name: 本机策略
+    type: select
+    proxies:
+      - DIRECT
+      - REJECT
+rules:
+  - DOMAIN-SUFFIX,invalid,REJECT
+  - MATCH,本机策略

@@ -1,0 +1,14 @@
+[
+  {
+    "name": "geoip.dat",
+    "url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
+    "sha256": "ccffaf79d3d76e0474ebdf5c9abc33cd6912f68a22898abddf32c8c063f0eeef",
+    "updated": "2026-12-21T01:26:50Z"
+  },
+  {
+    "name": "geosite.dat",
+    "url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+    "sha256": "2b349a80639f4bff8c31b8fe485d8149343c169028beaeded16599f2585fbce4",
+    "updated": "2026-12-21T01:26:52Z"
+  }
+]

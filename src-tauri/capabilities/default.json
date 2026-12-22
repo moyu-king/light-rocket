@@ -1,0 +1,10 @@
+{
+  "identifier": "main",
+  "description": "light-rocket desktop interface, without shell or filesystem access",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}
