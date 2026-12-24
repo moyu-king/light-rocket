@@ -6,8 +6,12 @@ mod profile;
 mod service;
 mod store;
 mod tun;
+mod updates;
 mod windows;
-use crate::{core::Core, store::Store};
+use crate::{
+    core::Core,
+    store::{SessionState, Store},
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +33,7 @@ use tauri::{
 
 struct Engine {
     db: Store,
+    last_session: SessionState,
     core: Option<Core>,
     exe: PathBuf,
     dir: PathBuf,
@@ -71,6 +76,28 @@ fn tray_toggle_system(app: &tauri::AppHandle) {
     tray_dispatch(app, "system", json!({"on": !enabled}));
 }
 
+fn resume_session(
+    previous: SessionState,
+    mut action: impl FnMut(&'static str, Value) -> Result<Value>,
+) -> Result<()> {
+    if previous == SessionState::Stopped {
+        return Ok(());
+    }
+    // Keep the ordinary core available while Windows requests TUN authorization.
+    action("start", json!({})).context("恢复会话时启动核心失败")?;
+    match previous {
+        SessionState::Tun => {
+            action("tun", json!({"on": true})).context("恢复会话时开启 TUN 失败")?;
+        }
+        SessionState::SystemProxy => {
+            action("system", json!({"on": true}))
+                .context("核心已启动，但恢复会话时开启系统代理失败")?;
+        }
+        SessionState::Core | SessionState::Stopped => {}
+    }
+    Ok(())
+}
+
 impl Engine {
     fn note(&mut self, msg: &str) {
         if self.logs.len() >= 200 {
@@ -103,6 +130,7 @@ impl Engine {
         let db = Store::open(&base.join("rill.db"))?;
         let mut e = Self {
             exit_on_close: Arc::new(AtomicBool::new(db.close_action()? == "exit")),
+            last_session: db.last_session()?,
             db,
             core: None,
             exe,
@@ -119,6 +147,38 @@ impl Engine {
         }
         e.note("客户端已就绪");
         Ok(e)
+    }
+    fn begin_session(&mut self, resume: bool) {
+        if self.core.is_some() {
+            return;
+        }
+        if !resume {
+            self.remember_session(false);
+            return;
+        }
+        let previous = self.last_session;
+        if let Err(error) = resume_session(previous, |op, args| self.action(op, args)) {
+            self.note(&format!("{error:#}"));
+            self.remember_session(false);
+        }
+    }
+    fn session_state(&self, system_proxy: bool) -> SessionState {
+        match &self.core {
+            None => SessionState::Stopped,
+            Some(core) if core.tun => SessionState::Tun,
+            Some(_) if system_proxy => SessionState::SystemProxy,
+            Some(_) => SessionState::Core,
+        }
+    }
+    fn remember_session(&mut self, system_proxy: bool) {
+        let state = self.session_state(system_proxy);
+        if self.last_session != state {
+            if self.db.set_last_session(state).is_ok() {
+                self.last_session = state;
+            } else {
+                self.note("无法保存运行状态，下次登录时可能无法正确恢复");
+            }
+        }
     }
     fn running(&self) -> Result<&Core> {
         self.core.as_ref().context("请先启动核心")
@@ -191,17 +251,22 @@ impl Engine {
             }
         }
     }
-    fn stop(&mut self) -> Result<()> {
+    // Exit cleanup must preserve the state from before the client shut down.
+    fn shutdown(&mut self) -> Result<()> {
         let restore = windows::restore().context("无法恢复系统代理，已保留备份");
+        self.stop_core();
+        restore
+    }
+    fn stop_core(&mut self) {
         if self.core.take().is_some() {
             self.note("核心已停止");
         }
         self.fail = 0;
-        restore
     }
     fn health(&mut self) {
         if self.core.as_mut().is_some_and(|c| !c.alive()) {
             self.core.take();
+            self.remember_session(false);
             self.note("代理核心意外退出，已尝试恢复系统代理和网络状态");
             if windows::restore().is_err() {
                 self.note("系统代理恢复失败，请检查 Windows 设置");
@@ -209,7 +274,9 @@ impl Engine {
         }
         if let Some(c) = &self.core {
             let tun = c.tun;
-            if tun || windows::owned().unwrap_or(false) {
+            let mut system =
+                !tun && windows::owned().unwrap_or(self.last_session == SessionState::SystemProxy);
+            if tun || system {
                 if !c.ready()
                     || if tun {
                         !c.tun_ready()
@@ -226,11 +293,14 @@ impl Engine {
                         drop(self.core.take());
                         self.note("连续三次无法确认 TUN 状态，已停止核心");
                     } else if windows::restore().is_ok() {
+                        system = false;
                         self.note("核心连续三次无响应，已恢复系统代理");
                     }
                     self.fail = 0;
                 }
             }
+            // A different app or Windows settings can also turn our proxy off.
+            self.remember_session(system);
         }
     }
     fn action(&mut self, op: &str, a: Value) -> Result<Value> {
@@ -250,7 +320,7 @@ impl Engine {
                     "nodeDns":c.is_some_and(|x|x.node_dns),"unifiedDelay":c.is_some_and(|x|x.unified_delay),
                     "concurrent":c.is_some_and(|x|x.concurrent),"tun":c.is_some_and(|x|x.tun),
                     "system":windows::owned()?,"autostart":windows::autostart_enabled().ok(),
-                    "closeAction":self.db.close_action()?,"logs":self.logs}),
+                    "appVersion":env!("CARGO_PKG_VERSION"),"closeAction":self.db.close_action()?,"logs":self.logs}),
                 );
             }
             "groups" => return Ok(json!(self.running()?.groups()?)),
@@ -278,15 +348,23 @@ impl Engine {
                 self.stopped()?;
                 let (core, missing) = self.launch_core(None)?;
                 self.core = Some(core);
+                self.remember_session(false);
                 if missing {
                     self.note("部分历史节点不可用，已使用核心默认值");
                 }
                 self.note("Mihomo 已启动，仅监听本机");
             }
-            "stop" => self.stop()?,
+            "stop" => {
+                let result = self.shutdown();
+                self.remember_session(false);
+                result?;
+            }
             "tun" => {
                 let enabled = a["on"].as_bool().context("缺少 TUN 开关状态")?;
-                self.set_tun(enabled)?;
+                let result = self.set_tun(enabled);
+                // Record the actual outcome, including cancellation and fallback to a local core.
+                self.remember_session(self.last_session == SessionState::SystemProxy);
+                result?;
             }
             "system" => {
                 let on = a["on"].as_bool().context("缺少开关状态")?;
@@ -318,6 +396,7 @@ impl Engine {
                     windows::restore()?;
                     self.note("已解除 light-rocket 的系统代理设置");
                 }
+                self.remember_session(on);
             }
             "mode" => {
                 let m = text("mode");
@@ -533,7 +612,57 @@ fn perform(
 mod import_tests {
     use super::*;
     use std::net::TcpListener;
-    struct TestDirectory(PathBuf);
+
+    #[test]
+    fn login_only_resumes_enabled_features_in_order() -> Result<()> {
+        for (previous, expected) in [
+            (SessionState::Stopped, vec![]),
+            (SessionState::Core, vec![("start", json!({}))]),
+            (
+                SessionState::SystemProxy,
+                vec![("start", json!({})), ("system", json!({"on": true}))],
+            ),
+            (
+                SessionState::Tun,
+                vec![("start", json!({})), ("tun", json!({"on": true}))],
+            ),
+        ] {
+            let mut actions = Vec::new();
+            resume_session(previous, |op, args| {
+                actions.push((op, args));
+                Ok(Value::Null)
+            })?;
+            assert_eq!(actions, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn login_stops_at_the_first_failed_operation() {
+        for (previous, failed, message) in [
+            (SessionState::SystemProxy, "start", "启动核心失败"),
+            (SessionState::Tun, "start", "启动核心失败"),
+            (SessionState::SystemProxy, "system", "开启系统代理失败"),
+            (SessionState::Tun, "tun", "开启 TUN 失败"),
+        ] {
+            let mut actions = Vec::new();
+            let error = resume_session(previous, |op, _| {
+                actions.push(op);
+                ensure!(op != failed, "模拟失败");
+                Ok(Value::Null)
+            })
+            .unwrap_err();
+            let expected = if failed == "start" {
+                vec!["start"]
+            } else {
+                vec!["start", failed]
+            };
+            assert_eq!(actions, expected);
+            assert!(error.to_string().contains(message));
+        }
+    }
+
+    pub(super) struct TestDirectory(pub(super) PathBuf);
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             if self.0.parent() == Some(std::env::temp_dir().as_path())
@@ -549,6 +678,100 @@ mod import_tests {
         }
     }
 
+    pub(super) fn test_engine(dir: PathBuf, port: u16) -> Result<Engine> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        db.0.execute("UPDATE settings SET port=?1", [port])?;
+        Ok(Engine {
+            exit_on_close: Arc::new(AtomicBool::new(false)),
+            last_session: db.last_session()?,
+            db,
+            core: None,
+            exe: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/mihomo.exe"),
+            dir,
+            logs: VecDeque::new(),
+            guard: None,
+            fail: 0,
+        })
+    }
+
+    #[test]
+    fn manual_launch_stays_idle_and_busy_port_leaves_proxy_alone() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut e = test_engine(PathBuf::new(), listener.local_addr()?.port())?;
+        for login in [false, true] {
+            e.last_session = SessionState::SystemProxy;
+            e.db.set_last_session(e.last_session)?;
+            e.begin_session(login);
+            assert!(e.core.is_none() && e.guard.is_none());
+            assert_eq!(e.db.last_session()?, SessionState::Stopped);
+            assert_eq!(
+                e.logs
+                    .iter()
+                    .any(|l| l["message"].as_str().unwrap().contains("端口已被占用")),
+                login
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires bundled Mihomo, uses loopback only"]
+    fn canceled_tun_login_keeps_the_local_core_without_enabling_system_proxy() -> Result<()> {
+        let scratch = TestDirectory(
+            std::env::temp_dir().join(format!("rill-import-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&scratch.0)?;
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut e = test_engine(scratch.0.clone(), port)?;
+        e.db.set_last_session(SessionState::Tun)?;
+        e.last_session = e.db.last_session()?;
+        let error = resume_session(e.last_session, |op, args| match op {
+            "start" => e.action(op, args),
+            "tun" => {
+                assert!(e.running()?.ready());
+                bail!("已取消 Windows 管理员授权")
+            }
+            _ => panic!("unexpected login action: {op}"),
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("已取消 Windows 管理员授权"));
+        assert!(e.running()?.ready() && !e.running()?.tun);
+        assert!(e.guard.is_none());
+        assert_eq!(e.db.last_session()?, SessionState::Core);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires bundled Mihomo, uses loopback only"]
+    fn login_resumes_core_after_exit_but_not_after_stop() -> Result<()> {
+        let scratch = TestDirectory(
+            std::env::temp_dir().join(format!("rill-import-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&scratch.0)?;
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut e = test_engine(scratch.0.clone(), port)?;
+        e.action("mode", json!({"mode":"global"}))?;
+        e.action("start", json!({}))?;
+        e.shutdown()?;
+        assert_eq!(e.db.last_session()?, SessionState::Core);
+        e.begin_session(true);
+        let core = e.running()?;
+        assert!(core.ready() && !core.tun);
+        assert_eq!(core.port, port);
+        assert_eq!(core.get("configs")?["mode"], "global");
+        assert!(e.guard.is_none());
+        // Simulate losing proxy ownership without changing Windows network settings.
+        e.remember_session(true);
+        assert_eq!(e.db.last_session()?, SessionState::SystemProxy);
+        e.health();
+        assert_eq!(e.db.last_session()?, SessionState::Core);
+        e.action("stop", json!({}))?;
+        assert_eq!(e.db.last_session()?, SessionState::Stopped);
+        e.begin_session(true);
+        assert!(e.core.is_none());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires bundled Mihomo and geographic databases"]
     fn subscription_import_refresh_and_start() -> Result<()> {
@@ -557,18 +780,7 @@ mod import_tests {
         );
         fs::create_dir(&scratch.0)?;
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-        let db = Store::open(std::path::Path::new(":memory:"))?;
-        db.0.execute("UPDATE settings SET port=?1", [port])?;
-        let shared = Arc::new(Mutex::new(Engine {
-            exit_on_close: Arc::new(AtomicBool::new(false)),
-            db,
-            core: None,
-            exe: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/mihomo.exe"),
-            dir: scratch.0.clone(),
-            logs: VecDeque::new(),
-            guard: None,
-            fail: 0,
-        }));
+        let shared = Arc::new(Mutex::new(test_engine(scratch.0.clone(), port)?));
         {
             let mut e = shared.lock().unwrap();
             assert!(e.action("tun", json!({"on":true})).is_err());
@@ -716,7 +928,7 @@ fn main() {
         }
         return;
     }
-    let startup_hidden = argv.get(1).is_some_and(|v| v == "--startup");
+    let login = argv.get(1).is_some_and(|v| v == "--startup");
     let mut context = tauri::generate_context!();
     // The first frame of the generated ICO is only 16 px.
     context.set_default_window_icon(Some(tauri::include_image!("icons/64x64.png")));
@@ -726,18 +938,29 @@ fn main() {
                 show(app)
             }
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Pending::default())
         .setup(move |app| {
             let engine = Engine::new(app)?;
+            let updated = engine
+                .db
+                .take_update(&app.package_info().version.to_string())?;
             app.manage(engine.exit_on_close.clone());
             let shared = Arc::new(Mutex::new(engine));
             app.manage(shared.clone());
             let weak = Arc::downgrade(&shared);
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(3));
-                let Some(engine) = weak.upgrade() else { break };
-                if let Ok(mut e) = engine.try_lock() {
-                    e.health();
-                };
+            std::thread::spawn(move || {
+                if let Ok(mut e) = shared.lock() {
+                    e.begin_session(login || updated);
+                }
+                drop(shared);
+                loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let Some(engine) = weak.upgrade() else { break };
+                    if let Ok(mut e) = engine.try_lock() {
+                        e.health();
+                    };
+                }
             });
             let open = MenuItem::with_id(app, "open", "打开 Light Rocket", true, None::<&str>)?;
             let rule = MenuItem::with_id(app, "mode-rule", "规则模式", true, None::<&str>)?;
@@ -774,7 +997,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            if !startup_hidden {
+            if !login || updated {
                 show(app.handle());
             }
             Ok(())
@@ -794,13 +1017,17 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![dispatch])
+        .invoke_handler(tauri::generate_handler![
+            dispatch,
+            updates::check_update,
+            updates::install_update
+        ])
         .build(context)
         .expect("无法初始化 light-rocket");
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             if let Ok(mut e) = app.state::<Shared>().lock() {
-                let _ = e.stop();
+                let _ = e.shutdown();
             };
         }
     });

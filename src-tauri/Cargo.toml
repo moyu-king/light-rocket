@@ -1,6 +1,6 @@
 [package]
 name = "light-rocket"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 default-run = "light-rocket"
 build = "build.rs"
@@ -11,6 +11,7 @@ tauri-build = { version = "2.6", features = [] }
 [dependencies]
 tauri = { version = "2.11", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = { version = "2.12", default-features = false, features = ["native-tls", "system-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,6 +31,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 [features]
 default = []
 custom-protocol = ["tauri/custom-protocol"]
+verify-release = ["tauri/test"]
 
 [profile.release]
 strip = true

@@ -83,7 +83,14 @@ pub fn contain(process: &std::process::Child) -> Result<OwnedHandle> {
         Ok(owner)
     }
 }
+// Tests that stop the core must never restore a running client's proxy backup.
+#[cfg(test)]
+const NET: &str = r"Software\RillDesktopTests\Internet Settings";
+#[cfg(test)]
+const KEY: &str = r"Software\RillDesktopTests";
+#[cfg(not(test))]
 const NET: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+#[cfg(not(test))]
 const KEY: &str = r"Software\RillDesktop";
 const BACKUP: &str = "UserProxyBackup";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

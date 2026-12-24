@@ -6,6 +6,7 @@ export type ProxyNode = {name:string;kind:string;delay:number|null;measured:stri
 export type Group = { name:string; now:string; kind:string; nodes:ProxyNode[] }
 export type Row = { id?:string; host:string; port:string; network:string; rule:string; up:number; down:number; via:string }
 export type State = {
+  appVersion?:string
   nodeDns?:boolean; unifiedDelay?:boolean; concurrent?:boolean; tun:boolean; autostart:boolean|null; closeAction:'tray'|'exit'
   port:number; mode:Mode; active:number; running:boolean; version?:string; session?:string; temporary:boolean; hasCore:boolean; unreachable:boolean
   profiles:Profile[]; uptime:number; system:boolean; logs:{time:number;message:string}[]

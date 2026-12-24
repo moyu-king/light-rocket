@@ -1,10 +1,18 @@
 use crate::{profile, windows};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 
 pub struct Store(pub Connection, bool);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    Stopped,
+    Core,
+    SystemProxy,
+    Tun,
+}
 
 impl Store {
     pub fn temporary(&self) -> bool {
@@ -55,11 +63,32 @@ impl Store {
           CREATE TABLE IF NOT EXISTS preferences(
              id INTEGER PRIMARY KEY CHECK(id=1),close_action TEXT NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS last_session(
+             id INTEGER PRIMARY KEY CHECK(id=1),
+             core_running INTEGER NOT NULL CHECK(core_running IN (0,1)),
+             system_proxy INTEGER NOT NULL CHECK(system_proxy IN (0,1) AND system_proxy<=core_running)
+          );
+          INSERT OR IGNORE INTO last_session(id,core_running,system_proxy) VALUES(1,0,0);
+          CREATE TABLE IF NOT EXISTS update_resume(
+             id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, created INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS choices(
              profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
              group_name TEXT NOT NULL, node TEXT NOT NULL, PRIMARY KEY(profile,group_name)
           );",
         )?;
+        // Earlier versions saved only the core and system proxy switches.
+        let has_tun: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('last_session') WHERE name='tun')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_tun {
+            db.execute_batch(
+                "ALTER TABLE last_session ADD COLUMN tun INTEGER NOT NULL DEFAULT 0
+                 CHECK(tun IN (0,1) AND tun+system_proxy<=core_running);",
+            )?;
+        }
         if db.query_row("SELECT count(*) FROM profiles", [], |r| r.get::<_, i64>(0))? == 0 {
             let initial = profile::normalize(profile::BASE)?;
             db.execute(
@@ -70,6 +99,51 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO settings VALUES(1,7890,'rule',1)", [])?;
         db.execute("INSERT OR IGNORE INTO preferences VALUES(1,'tray')", [])?;
         Ok(store)
+    }
+    pub fn last_session(&self) -> Result<SessionState> {
+        Ok(self.0.query_row(
+            "SELECT core_running,system_proxy,tun FROM last_session WHERE id=1",
+            [],
+            |r| {
+                Ok(match (r.get(0)?, r.get(1)?, r.get(2)?) {
+                    (true, false, true) => SessionState::Tun,
+                    (true, true, false) => SessionState::SystemProxy,
+                    (true, false, false) => SessionState::Core,
+                    _ => SessionState::Stopped,
+                })
+            },
+        )?)
+    }
+    pub fn set_last_session(&self, state: SessionState) -> Result<()> {
+        self.0.execute(
+            "UPDATE last_session SET core_running=?1,system_proxy=?2,tun=?3 WHERE id=1",
+            params![
+                state != SessionState::Stopped,
+                state == SessionState::SystemProxy,
+                state == SessionState::Tun
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn mark_update(&self, version: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO update_resume VALUES(1,?1,unixepoch())",
+            [version],
+        )?;
+        Ok(())
+    }
+    // Consume even a mismatched or expired marker, e.g. after a canceled installer.
+    pub fn take_update(&self, version: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row(
+                "DELETE FROM update_resume WHERE id=1
+             RETURNING version=?1 AND unixepoch()-created BETWEEN 0 AND 1800",
+                [version],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
     pub fn close_action(&self) -> Result<String> {
         Ok(self
@@ -212,6 +286,59 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_resume_is_one_shot_and_version_bound() -> Result<()> {
+        let db = Store::temporary_db()?;
+        db.set_last_session(SessionState::Tun)?;
+        db.mark_update("0.1.8")?;
+        let db = Store::initialize(db.0, true)?;
+        assert!(db.take_update("0.1.8")?);
+        assert_eq!(db.last_session()?, SessionState::Tun);
+        assert!(!db.take_update("0.1.8")?);
+        db.mark_update("0.1.8")?;
+        assert!(!db.take_update("0.1.7")?);
+        assert!(!db.take_update("0.1.8")?);
+        db.mark_update("0.1.8")?;
+        db.0.execute("UPDATE update_resume SET created=unixepoch()-1801", [])?;
+        assert!(!db.take_update("0.1.8")?);
+        Ok(())
+    }
+    #[test]
+    fn last_session_defaults_to_stopped_on_upgrade_and_tracks_changes() -> Result<()> {
+        let old = Store::temporary_db()?;
+        old.set_close_action("exit")?;
+        old.0.execute("DROP TABLE last_session", [])?;
+        let mut db = Store::initialize(old.0, true)?;
+        assert_eq!(db.close_action()?, "exit");
+        assert_eq!(db.last_session()?, SessionState::Stopped);
+        for state in [
+            SessionState::SystemProxy,
+            SessionState::Tun,
+            SessionState::Core,
+            SessionState::Stopped,
+        ] {
+            db.set_last_session(state)?;
+            db = Store::initialize(db.0, true)?;
+            assert_eq!(db.last_session()?, state);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tun_upgrade_preserves_existing_proxy_and_enforces_exclusivity() -> Result<()> {
+        let old = Store::temporary_db()?;
+        old.0.execute_batch(
+            "ALTER TABLE last_session DROP COLUMN tun;
+             UPDATE last_session SET core_running=1,system_proxy=1;",
+        )?;
+        let db = Store::initialize(old.0, true)?;
+        assert_eq!(db.last_session()?, SessionState::SystemProxy);
+        assert!(db.0.execute("UPDATE last_session SET tun=1", []).is_err());
+        db.set_last_session(SessionState::Stopped)?;
+        assert!(db.0.execute("UPDATE last_session SET tun=1", []).is_err());
+        Ok(())
+    }
+
     #[test]
     fn upgrade_preserves_active_subscription_and_selection() -> Result<()> {
         let original = Store::temporary_db()?;

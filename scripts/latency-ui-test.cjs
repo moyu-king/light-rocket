@@ -18,6 +18,19 @@ await page.addInitScript(()=>{
 window.isTauri=true
 const test={tun:false,system:false,autostart:false,closeAction:'tray',count:0,max:0,active:0,select:0,n:81,session:'a',ms:50,args:[],mode:'rule',running:false,network:false,failRefresh:true,actions:[]}
 window.fixture=test
+test.checks=0
+test.installs=[]
+// Run only the updater's two long timers on demand, keeping the regular UI clock.
+const schedule=window.setTimeout.bind(window)
+window.setTimeout=(callback,delay,...args)=>{
+ if(delay===10000||delay===86400000){
+   test.updateTimer={callback,delay}
+   return -1
+ }
+ return schedule(callback,delay,...args)
+}
+const cancel=window.clearTimeout.bind(window)
+window.clearTimeout=id=>{if(id===-1)test.updateTimer=null;else cancel(id)}
 test.profiles=[
  {id:4,name:'备用订阅',count:36,subscription:true,updated:1797907292},
  {id:3,name:'本地测试',count:3,subscription:false,updated:1797807232},
@@ -27,8 +40,20 @@ test.edits=[]
 const names=['香港 · 中环 01','香港 · 中环 02','新加坡 · 滨海湾','日本 · 东京 01','日本 · 东京 02','英国 · 伦敦','美国 · 西雅图','美国 · 洛杉矶','德国 · 法兰克福','韩国 · 首尔','法国 · 巴黎','中国台湾 · 台北']
 window.__TAURI_INTERNALS__={
  metadata:{currentWindow:{label:'main'}},
- transformCallback:handler=>{test.visibility=handler;return 1},
- invoke:async(cmd,{op,args,event})=>{
+ transformCallback:handler=>{test.visibility??=handler;return 1},
+ invoke:async(cmd,{op,args,event,version,progress})=>{
+ if(cmd==='check_update'){
+   test.checks++
+   if(test.checkError)throw '模拟检查失败'
+   return test.release||null
+ }
+ if(cmd==='install_update'){
+   test.installs.push(version)
+   progress.onmessage({stage:'download',received:1024,total:2048})
+   await new Promise(resolve=>test.finishDownload=resolve)
+   progress.onmessage({stage:'verify'})
+   throw '模拟签名校验失败'
+ }
  if(cmd==='plugin:event|listen'&&event==='rill-visibility')return 1
  if(cmd==='plugin:window|is_visible'){
    test.visibilityChecked=true
@@ -36,7 +61,7 @@ window.__TAURI_INTERNALS__={
  }
  if(cmd!=='dispatch')throw Error('unexpected command '+cmd)
  const nodes=Array.from({length:test.n},(_,i)=>({name:names[i]||'测试节点 '+i,provider:null,kind:['Shadowsocks','Trojan','Vmess'][i%3],testable:true,delay:i===0?66:i===2?0:null,measured:null}))
- if(op==='state')return {version:'v1.19.35',running:test.running,port:7890,active:2,profiles:test.profiles.map(p=>p.id===2?{...p,count:test.n}:{...p}),mode:test.mode,session:test.running?test.session:null,metrics:test.running?(test.sample||{rows:[],count:0,up:1,down:2}):null,logs:[],system:test.system,tun:test.tun,autostart:test.autostart,closeAction:test.closeAction,uptime:test.sample?4971:50,hasCore:true,nodeDns:test.network,unifiedDelay:test.network,concurrent:test.network}
+ if(op==='state')return {appVersion:'0.1.7',version:'v1.19.35',running:test.running,port:7890,active:2,profiles:test.profiles.map(p=>p.id===2?{...p,count:test.n}:{...p}),mode:test.mode,session:test.running?test.session:null,metrics:test.running?(test.sample||{rows:[],count:0,up:1,down:2}):null,logs:[],system:test.system,tun:test.tun,autostart:test.autostart,closeAction:test.closeAction,uptime:test.sample?4971:50,hasCore:true,nodeDns:test.network,unifiedDelay:test.network,concurrent:test.network}
  if(op==='tun'){
    assertSwitch(args.on)
    test.tunCalls=(test.tunCalls||0)+1
@@ -293,8 +318,8 @@ assert.equal(await page.locator('.delay.timeout,.delay.checking,.delay.queued').
 await page.evaluate(()=>{fixture.mode='global';fixture.network=true;fixture.ms=50})
 await btn('刷新').click()
 await page.getByText('全部测速 · 13').waitFor()
-assert.deepEqual(await groupNames(),['GLOBAL · 全局出口','手动选择','自动选择'])
-assert.deepEqual(await groupState(),['true','false','false'])
+assert.deepEqual(await groupNames(),['GLOBAL · 全局出口'])
+assert.deepEqual(await groupState(),['true'])
 assert.equal(await page.locator('.mode-label').innerText(),'全局模式')
 await page.evaluate(()=>{fixture.mode='rule';fixture.extra=true;fixture.n=81})
 await btn('刷新').click()
@@ -498,6 +523,64 @@ await cdp.send('Emulation.setEmulatedMedia',{features:[]})
 await checked(motion,true)
 await verifyMotion(true)
 console.log('PASS: five moving layers, steady foreground, persisted pause, tray and document visibility, hidden launch, accessibility, 900x630 and 1120x746')
+const auto='自动检查更新'
+const fireUpdate=async delay=>{
+ assert.equal(await page.evaluate(()=>fixture.updateTimer?.delay),delay)
+ await page.evaluate(()=>fixture.updateTimer.callback())
+}
+await checked(auto,true)
+await page.getByText('Light Rocket v0.1.7').waitFor()
+await page.evaluate(()=>fixture.checkError=true)
+await fireUpdate(10000)
+assert.equal(await page.getByText('模拟检查失败').count(),0)
+await btn('检查更新').click()
+await page.getByText('模拟检查失败').waitFor()
+await page.evaluate(()=>fixture.checkError=false)
+await btn('检查更新').click()
+await page.getByText(/^已是最新版本/).waitFor()
+await tray(false)
+await page.evaluate(()=>fixture.release={version:'0.1.8',notes:'更新说明 <img src=x>\n测试更新'})
+await fireUpdate(86400000)
+assert.equal(await page.getByRole('dialog').count(),0)
+await tray(true)
+await page.getByText('发现新版本 v0.1.8').waitFor()
+assert.equal(await page.locator('.release-notes img').count(),0)
+await btn('跳过此版本').click()
+await toggle(auto).click()
+await checked(auto,false)
+await page.reload()
+await page.waitForFunction(()=>fixture.visibilityChecked)
+await tray(true)
+await btn('设置').click()
+await checked(auto,false)
+assert.ok(await page.evaluate(()=>!fixture.updateTimer))
+await toggle(auto).click()
+await page.evaluate(()=>fixture.release={version:'0.1.8',notes:'修复连接问题'})
+await fireUpdate(10000)
+await page.getByText(/^已跳过 v0.1.8/).waitFor()
+assert.equal(await page.getByRole('dialog').count(),0)
+await btn('检查更新').click()
+await btn('稍后提醒').click()
+await page.evaluate(()=>fixture.release={version:'0.1.9',notes:'改进软件更新体验。\n修复连接问题。'})
+await fireUpdate(86400000)
+await page.getByText('发现新版本 v0.1.9').waitFor()
+await page.setViewportSize({width:900,height:630})
+await checkWidth()
+if(process.argv[3])await screenshot('update-dialog')
+assert.deepEqual(await page.evaluate(()=>fixture.installs),[])
+await btn('立即更新').click()
+await page.getByText(/正在下载 1.0 KB/).waitFor()
+assert.equal(await page.locator('.update-progress progress').evaluate(p=>p.value),.5)
+await page.keyboard.press('Escape')
+assert.equal(await page.getByRole('dialog').count(),1)
+await page.evaluate(()=>fixture.finishDownload())
+await page.getByText('模拟签名校验失败').waitFor()
+assert.deepEqual(await page.evaluate(()=>fixture.installs),['0.1.9'])
+await btn('稍后提醒').click()
+await btn('查看更新').scrollIntoViewIfNeeded()
+await checkWidth()
+if(process.argv[3])await screenshot('updates')
+console.log('PASS: update scheduling, tray deferral, failure, skip, persistence, manual override, confirmation, progress and signature errors')
 assert.deepEqual(errors,[])
 console.log('PASS: mock nodes, single / group / 81 unique tests, concurrency=6, sort, filter, settings, sticky progress, stop, page return, session reset during test, click separation, direct hint, retry hidden failures, 900px + 1120px')
 }finally{await browser.close()}

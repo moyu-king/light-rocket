@@ -147,6 +147,10 @@ header p{margin-top:3px}
 .stack.preferences{gap:10px}
 .preferences .section-title{padding-left:7px}
 .preferences .card+.section-title{margin-top:7px}
+.update-actions{display:flex;gap:8px;flex:none}
+.release-notes{white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto;user-select:text}
+.update-progress{margin-top:18px}
+.update-progress progress{width:100%;height:9px;accent-color:var(--brand)}
 .toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);padding:12px 20px;background:#102e51dd;backdrop-filter:blur(18px);color:white;border-radius:28px;box-shadow:0 6px 25px #11224125;font-size:13px;pointer-events:none;z-index:4}
 .back{position:fixed;inset:0;background:#10254a38;display:grid;place-items:center;backdrop-filter:blur(9px) saturate(125%);z-index:5}
 .dialog{width:454px;overflow:auto;max-height:93vh;padding:25px 27px;border-radius:28px;background:linear-gradient(145deg,#ffffffed,#eff7ffd9);box-shadow:var(--lift),0 18px 70px #162f5c35;outline:none}

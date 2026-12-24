@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "light-rocket",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "identifier": "dev.lightrocket.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -23,6 +23,18 @@
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data:; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwNEYyMDAxQjQ2Q0FGRkIKUldUN3IyeTBBU0JQc0FsN3dIc0p6U3lIM1FMZk1oa09oSGxsclFKbVV1NzVUSnY4U2dtMTk5RGoK",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/moyu-king/light-rocket/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   },
   "bundle": {

@@ -7,6 +7,7 @@ import { LayoutDashboard, Waypoints, FolderOpen, ListFilter, Activity, ScrollTex
 import Chart from './Chart.vue'
 import Waterlight from './Waterlight.vue'
 import NodePanel from './NodePanel.vue'
+import { useUpdates } from './updates'
 import { results as latencyResults, expandedGroups } from './latency'
 import { call, native, size, duration, stamp, empty, type State, type Mode, type Group, type Profile } from './api'
 
@@ -17,7 +18,7 @@ const tabs=[
   {name:'分流规则',icon:ListFilter,desc:'查看生效顺序，规则模式下从上到下匹配'},
   {name:'连接',icon:Activity,desc:'显示最近采样的前 250 条活动连接'},
   {name:'运行日志',icon:ScrollText,desc:'记录本次会话的客户端事件，最多保留 200 条'},
-  {name:'设置',icon:Settings2,desc:'调整外观、窗口行为和网络连接方式'}
+  {name:'设置',icon:Settings2,desc:'管理启动、网络、安全与软件更新'}
 ]
 const modes:Record<Mode,string>={rule:'规则',global:'全局',direct:'直连'}
 const state=ref<State>({...empty}),page=ref(0),loaded=ref(false),busy=ref(''),fail=ref(''),message=ref('')
@@ -220,6 +221,8 @@ async function manualRefresh(){try{fail.value='';await refresh(true)}catch(e){fa
 const motionKey='rill.animatedBackground'
 const animated=ref(true),pageHidden=ref(document.hidden),inTray=ref(native)
 const hidden=computed(()=>pageHidden.value||inTray.value)
+const {automatic,available,checking,checkError,summary,progress,progressText,toggleUpdates,checkUpdate,
+  showUpdate,skipUpdate,installUpdate}=useUpdates(hidden,loaded,modal,busy,fail,notify)
 const quiet=window.matchMedia('(prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce)')
 const reduced=ref(quiet.matches)
 try{animated.value=localStorage.getItem(motionKey)!=='off'}catch{/* Private storage may be unavailable. */}
@@ -423,7 +426,7 @@ onBeforeUnmount(()=>{
       <div class="card settings">
         <div class="pair">
           <div class="setting-leading"><span class="setting-icon blue"><Power/></span><div><h3>登录 Windows 时启动</h3>
-            <p>{{state.autostart===null?'无法读取当前账户的启动项，请检查 Windows 权限。':'登录后在托盘启动 Light Rocket，代理核心保持关闭。'}}</p>
+            <p>{{state.autostart===null?'无法读取当前账户的启动项，请检查 Windows 权限。':state.temporary?'登录后在托盘启动。临时会话无法保存上次的运行状态。':'登录后在托盘启动，按上次状态恢复核心、系统代理或 TUN。TUN 可能需要管理员授权。'}}</p>
           </div></div>
           <button role="switch" aria-label="登录 Windows 时启动" :aria-checked="!!state.autostart" :class="['switch',{enabled:state.autostart}]" @click="toggleAutostart" :disabled="!!busy||!native||!loaded||state.autostart===null"><i></i></button>
         </div>
@@ -448,6 +451,27 @@ onBeforeUnmount(()=>{
           <form class="port" @submit.prevent="run('port',{port},'已保存端口')"><input aria-label="本地混合端口" type="number" min="1024" max="65535" required v-model.number="port" :disabled="state.running"/><button class="primary" :disabled="!!busy||state.running||!native||port===state.port">保存</button></form>
         </div>
       </div>
+      <h3 class="section-title">软件更新</h3>
+      <div class="card settings">
+        <div class="pair">
+          <div class="setting-leading"><span class="setting-icon blue"><Download/></span>
+            <div><h3>Light Rocket <span v-if="state.appVersion">v{{state.appVersion}}</span></h3>
+              <p role="status">{{summary}}</p>
+              <p v-if="checkError" class="field-error" role="alert">{{checkError}}</p>
+            </div>
+          </div>
+          <div class="update-actions">
+            <button :disabled="!native||!loaded||checking||!!busy" @click="checkUpdate()"><RefreshCw :class="{spin:checking}"/>{{checking?'检查中…':'检查更新'}}</button>
+            <button v-if="available" class="primary" :disabled="checking||!!busy" @click="showUpdate">查看更新</button>
+          </div>
+        </div>
+        <div class="pair">
+          <div class="setting-leading"><span class="setting-icon mint"><Clock3/></span>
+            <div><h3>自动检查更新</h3><p>启动 10 秒后检查，此后每 24 小时检查一次。确认后才会下载。</p></div>
+          </div>
+          <button role="switch" aria-label="自动检查更新" :aria-checked="automatic" :class="['switch',{enabled:automatic}]" :disabled="!native||!!busy" @click="toggleUpdates"><i></i></button>
+        </div>
+      </div>
       <h3 class="section-title">隐私与安全</h3>
       <div class="card settings">
         <div class="pair"><div class="setting-leading"><span class="setting-icon gray"><LockKeyhole/></span><div><h3>本机访问</h3><p>控制接口使用随机端口和密钥，禁止局域网连接。</p></div></div><span class="tag">127.0.0.1</span></div>
@@ -458,8 +482,25 @@ onBeforeUnmount(()=>{
   <div v-if="message" class="toast" role="status"><CheckCircle2/>{{message}}</div>
   <div v-if="modal" class="back" @click.self="!busy&&close()">
     <div class="dialog" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-      <div class="pair"><h2 id="dialog-title">{{modal==='add'?'导入配置':modal==='edit'?(editing?.subscription?'编辑订阅':'编辑本地配置'):modal==='tun'?'开启 TUN 模式？':modal==='system'?'开启系统代理？':'删除此配置？'}}</h2><button :disabled="!!busy" class="plain" aria-label="关闭" @click="close"><X/></button></div>
-      <form v-if="modal==='edit'" @submit.prevent="saveEdit" class="stack edit-profile">
+      <div class="pair"><h2 id="dialog-title">{{modal==='update'?'发现新版本 v'+available?.version:modal==='add'?'导入配置':modal==='edit'?(editing?.subscription?'编辑订阅':'编辑本地配置'):modal==='tun'?'开启 TUN 模式？':modal==='system'?'开启系统代理？':'删除此配置？'}}</h2><button :disabled="!!busy" class="plain" aria-label="关闭" @click="close"><X/></button></div>
+      <template v-if="modal==='update'&&available">
+        <div class="edit-link">
+          <span><Download/>Light Rocket · 当前版本 v{{state.appVersion}}</span>
+          <p class="release-notes">{{available.notes?.trim()||'此版本未提供更新说明。'}}</p>
+        </div>
+        <p v-if="state.temporary" class="field-error">当前是临时会话，更新重启后将丢失临时配置和选择。请先导出需要保留的配置。</p>
+        <p v-else>验证签名后将安装并重启。现有连接会短暂中断，重启后会尝试恢复代理状态。{{state.tun?'恢复 TUN 可能需要管理员授权。':''}}</p>
+        <div v-if="progress" class="update-progress" role="status">
+          <progress :value="progress.stage==='download'&&progress.total?progress.received/progress.total:undefined" aria-label="软件更新进度"/>
+          <p>{{progressText}}</p>
+        </div>
+        <div v-else class="buttons">
+          <button class="plain" @click="skipUpdate">跳过此版本</button>
+          <button @click="close">稍后提醒</button>
+          <button class="primary" @click="installUpdate"><Download/>立即更新</button>
+        </div>
+      </template>
+      <form v-else-if="modal==='edit'" @submit.prevent="saveEdit" class="stack edit-profile">
         <label class="edit-name">配置名称<input ref="editNameInput" aria-label="配置名称" v-model="form.name" @input="fail=''" :disabled="!!busy" maxlength="60" required autocomplete="off" /></label>
         <div v-if="editing?.subscription" class="edit-link">
           <div class="pair"><span><Link2/>订阅地址</span>
@@ -490,6 +531,7 @@ onBeforeUnmount(()=>{
         <p>Light Rocket 会请求 Windows 管理员权限，重启核心并创建虚拟网卡。现有连接会中断，其他应用的流量也可能经过当前配置。</p>
         <div class="edit-link tun-info"><span><Shield/>{{modes[state.mode]}}模式 · {{active?.name}}</span>
           <p>请先关闭其他 VPN 或 TUN。保留系统 DNS，部分查询可能直连。停止核心后自动关闭 TUN。</p>
+          <p v-if="state.autostart&&!state.temporary">已开启登录自启。如果退出前 TUN 仍在运行，下次登录时会尝试恢复，Windows 可能再次请求管理员授权。</p>
           <p v-if="state.mode==='direct'||state.active===1" class="field-error">当前使用直连，开启 TUN 后仍会直连。</p>
         </div>
         <div class="buttons"><button :disabled="!!busy" @click="close">取消</button>
